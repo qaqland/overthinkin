@@ -9,8 +9,11 @@ import time
 
 
 WIDTH = 61	# one cell per dial minute, so a tick index is a cell index
-MINUTE_WIDTH = 3
-HOUR_WIDTH = 5
+HOUR_WIDTH = 3	# short and thick, like a real hour hand
+MINUTE_WIDTH = 5	# long and thin
+HOUR_HAND = "━"
+MINUTE_HAND = "─"
+MARK = "│"
 RESET = "\033[0m"
 DIM = "\033[2m"
 HOUR = "\033[2;36m"
@@ -34,10 +37,11 @@ def render(hour, minute, styled=False):
 	styles = [""] * WIDTH
 
 	# Hands are segments of the strap, not points, and they wrap around the ends
-	# so a hand near 0 or 60 still lights up the far corner.
+	# so a hand near 0 or 60 still lights up the far corner. The hour hand is
+	# drawn last so it sits on top, like a real dial: "─━━━─" when they meet.
 	for index, char, style, span in (
-		((hour % 12) * 5, "-", HOUR, HOUR_WIDTH),
-		(minute, "=", MINUTE, MINUTE_WIDTH),
+		(minute, MINUTE_HAND, MINUTE, MINUTE_WIDTH),
+		((hour % 12) * 5, HOUR_HAND, HOUR, HOUR_WIDTH),
 	):
 		for offset in range(span // 2, span // 2 - span, -1):
 			cell = (index + offset) % WIDTH
@@ -47,9 +51,9 @@ def render(hour, minute, styled=False):
 	# Separators win over both hands, so a hand that lands on a mark shows the
 	# mark through it ("stuck on the mark") and never hides it.
 	for tick in (0, 15, 30, 45, 60):
-		cells[tick] = "$"
+		cells[tick] = MARK
 		styles[tick] = DIM
-	assert "=" in cells and all(cells[tick] == "$" for tick in (0, 15, 30, 45, 60))
+	assert MINUTE_HAND in cells and HOUR_HAND in cells and all(cells[tick] == MARK for tick in (0, 15, 30, 45, 60))
 
 	if not styled:
 		return "".join(cells)
