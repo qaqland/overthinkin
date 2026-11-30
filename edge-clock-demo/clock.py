@@ -23,7 +23,7 @@ JUNCTIONS = {
 RESET = "\033[0m"
 DIM = "\033[2m"
 HOUR = "\033[2;36m"
-MINUTE = "\033[1m"
+MINUTE = ""
 
 
 def parse_time(value):
