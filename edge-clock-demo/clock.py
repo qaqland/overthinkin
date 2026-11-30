@@ -14,6 +14,12 @@ MINUTE_WIDTH = 5	# long and thin
 HOUR_HAND = "━"
 MINUTE_HAND = "─"
 MARK = "│"
+TICKS = (0, 15, 30, 45, 60)
+# A hand crossing a mark keeps its stroke: "━│━" becomes "━┿━".
+JUNCTIONS = {
+	MINUTE_HAND: "┼",
+	HOUR_HAND: "┿",
+}
 RESET = "\033[0m"
 DIM = "\033[2m"
 HOUR = "\033[2;36m"
@@ -48,12 +54,14 @@ def render(hour, minute, styled=False):
 			cells[cell] = char
 			styles[cell] = style
 
-	# Separators win over both hands, so a hand that lands on a mark shows the
-	# mark through it ("stuck on the mark") and never hides it.
-	for tick in (0, 15, 30, 45, 60):
-		cells[tick] = MARK
-		styles[tick] = DIM
-	assert MINUTE_HAND in cells and HOUR_HAND in cells and all(cells[tick] == MARK for tick in (0, 15, 30, 45, 60))
+	# A hand on a mark becomes a junction glyph, so neither one is lost.
+	for tick in TICKS:
+		if cells[tick] in JUNCTIONS:
+			cells[tick] = JUNCTIONS[cells[tick]]
+		else:
+			cells[tick] = MARK
+			styles[tick] = DIM
+	assert all(cells[tick] == MARK or cells[tick] in JUNCTIONS.values() for tick in TICKS)
 
 	if not styled:
 		return "".join(cells)
