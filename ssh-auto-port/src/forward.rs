@@ -1,15 +1,18 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use russh::client::Handle;
+use russh::client::{Handle, Msg};
+use russh::Channel;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::probe::Target;
 use crate::Handler;
 
 const RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -19,6 +22,7 @@ const MAX_REMAP_PORT: u32 = 65535;
 
 struct Forward {
     local_port: u16,
+    target: Arc<AtomicU8>,
     cancellation: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -50,10 +54,11 @@ impl ForwardManager {
     pub async fn reconcile(
         &mut self,
         session: &Arc<Handle<Handler>>,
-        target: BTreeSet<u16>,
+        target: BTreeMap<u16, Target>,
         skip: bool,
     ) {
-        let removed: Vec<u16> = self.desired.difference(&target).copied().collect();
+        let desired_ports: BTreeSet<u16> = target.keys().copied().collect();
+        let removed: Vec<u16> = self.desired.difference(&desired_ports).copied().collect();
 
         for port in removed {
             if let Some(forward) = self.forwards.remove(&port) {
@@ -65,21 +70,27 @@ impl ForwardManager {
             self.retry_at.remove(&port);
         }
 
+        for (&port, &remote_target) in &target {
+            if let Some(forward) = self.forwards.get(&port) {
+                forward.target.store(remote_target as u8, Ordering::Relaxed);
+            }
+        }
+
         let now = Instant::now();
-        let pending: Vec<u16> = target
+        let pending: Vec<(u16, Target)> = target
             .iter()
-            .filter(|port| !self.forwards.contains_key(port))
-            .filter(|port| !self.skipped.contains(port))
-            .filter(|port| {
+            .filter(|(port, _)| !self.forwards.contains_key(port))
+            .filter(|(port, _)| !self.skipped.contains(port))
+            .filter(|(port, _)| {
                 self.retry_at
                     .get(port)
                     .is_none_or(|retry_at| *retry_at <= now)
             })
-            .copied()
+            .map(|(&port, &remote_target)| (port, remote_target))
             .collect();
 
-        for port in pending {
-            match add_forward(session, port, skip).await {
+        for (port, remote_target) in pending {
+            match add_forward(session, port, remote_target, skip).await {
                 Ok(ForwardSetup::Started(forward)) => {
                     self.forwards.insert(port, forward);
                     self.retry_at.remove(&port);
@@ -101,7 +112,7 @@ impl ForwardManager {
             }
         }
 
-        self.desired = target;
+        self.desired = desired_ports;
     }
 
     pub async fn stop_all(self) {
@@ -146,6 +157,7 @@ async fn stop_all_cancels_and_waits_for_listeners() {
         local_port,
         Forward {
             local_port,
+            target: Arc::new(AtomicU8::new(Target::V4 as u8)),
             cancellation: cancellation.clone(),
             task,
         },
@@ -172,6 +184,7 @@ async fn find_free_near(port: u16) -> Result<Option<(TcpListener, u16)>> {
 async fn add_forward(
     session: &Arc<Handle<Handler>>,
     port: u16,
+    remote_target: Target,
     skip: bool,
 ) -> Result<ForwardSetup> {
     let (listener, local_port, remapped) = match try_bind(port).await? {
@@ -198,15 +211,18 @@ async fn add_forward(
         info!("+ forward 127.0.0.1:{local_port} -> remote :{port}");
     }
 
+    let target = Arc::new(AtomicU8::new(remote_target as u8));
     let cancellation = CancellationToken::new();
     let task = tokio::spawn(accept_loop(
         listener,
         session.clone(),
         port,
+        target.clone(),
         cancellation.clone(),
     ));
     Ok(ForwardSetup::Started(Forward {
         local_port,
+        target,
         cancellation,
         task,
     }))
@@ -218,6 +234,7 @@ async fn accept_loop(
     listener: TcpListener,
     session: Arc<Handle<Handler>>,
     remote_port: u16,
+    target: Arc<AtomicU8>,
     cancellation: CancellationToken,
 ) {
     let mut connections = JoinSet::new();
@@ -237,6 +254,7 @@ async fn accept_loop(
                         socket,
                         session.clone(),
                         remote_port,
+                        Target::from_u8(target.load(Ordering::Relaxed)),
                         cancellation.clone(),
                     ));
                 }
@@ -258,23 +276,45 @@ async fn accept_loop(
     }
 }
 
+async fn open_direct_tcpip(
+    session: &Handle<Handler>,
+    hosts: &[&str],
+    remote_port: u16,
+    cancellation: &CancellationToken,
+) -> Option<Channel<Msg>> {
+    for (index, host) in hosts.iter().enumerate() {
+        let result = tokio::select! {
+            _ = cancellation.cancelled() => return None,
+            result = session.channel_open_direct_tcpip(*host, remote_port as u32, "127.0.0.1", 0) => result,
+        };
+        match result {
+            Ok(channel) => return Some(channel),
+            Err(error) => {
+                debug!(
+                    "cannot open direct-tcpip channel to {host}:{remote_port}: {error}{}",
+                    if index + 1 < hosts.len() {
+                        "; trying fallback"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+    None
+}
+
 async fn proxy_connection(
     mut socket: TcpStream,
     session: Arc<Handle<Handler>>,
     remote_port: u16,
+    target: Target,
     cancellation: CancellationToken,
 ) {
-    let channel = tokio::select! {
-        _ = cancellation.cancelled() => return,
-        result = session.channel_open_direct_tcpip("127.0.0.1", remote_port as u32, "127.0.0.1", 0) => {
-            match result {
-                Ok(channel) => channel,
-                Err(error) => {
-                    debug!("cannot open direct-tcpip channel to :{remote_port}: {error}");
-                    return;
-                }
-            }
-        }
+    let Some(channel) =
+        open_direct_tcpip(&session, target.hosts(), remote_port, &cancellation).await
+    else {
+        return;
     };
 
     let mut stream = channel.into_stream();

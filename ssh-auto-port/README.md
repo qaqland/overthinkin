@@ -1,10 +1,11 @@
 # ssh-auto-port
 
-`ssh-auto-port` watches listening IPv4 TCP ports on an SSH host and maintains
-matching loopback-only local forwards over one persistent SSH connection.
-The remote host must provide Linux `/proc/net/tcp`, which is read immediately
-on connection and then every 2 seconds.
-IPv6 listeners are not discovered or forwarded.
+`ssh-auto-port` watches listening TCP ports (IPv4, IPv6, and dual-stack) on an
+SSH host and maintains matching loopback-only local forwards over one persistent
+SSH connection.
+The remote host must provide Linux `/proc/net/tcp` (and `/proc/net/tcp6` when
+IPv6 is enabled), which is read immediately on connection and then every 2
+seconds.
 
 The local client runs on Linux and Windows (ssh-agent: `SSH_AUTH_SOCK` on
 Unix, the `\\.\pipe\openssh-ssh-agent` named pipe on Windows).

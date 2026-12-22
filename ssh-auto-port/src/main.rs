@@ -1,6 +1,6 @@
 //! ssh-auto-port: watch a remote host's listening TCP ports over a single SSH
 //! connection (russh, pure-library, no `ssh` subprocess) and automatically
-//! maintain matching local forwards (ssh -L 127.0.0.1:PORT:127.0.0.1:PORT).
+//! maintain matching local forwards (local 127.0.0.1:PORT -> remote loopback:PORT).
 //!
 //! All connection parameters come from ~/.ssh/config (parsed via russh-config);
 //! the only positional argument is a Host alias from that file.
@@ -376,7 +376,7 @@ async fn poll_loop(session: Arc<Handle<Handler>>, params: &SessionParams) -> Res
 
         match parse_frame(&frame) {
             Ok(mut ports) => {
-                ports.retain(|port| {
+                ports.retain(|port, _| {
                     *port >= params.port_lo
                         && *port <= params.port_hi
                         && !params.exclude.contains(port)
